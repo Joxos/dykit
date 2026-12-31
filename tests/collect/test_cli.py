@@ -92,6 +92,7 @@ class TestCollectCommand:
             message_callback=ANY,
             sink_factory=ANY,
             data_dir=ANY,
+            rejoin_interval=0.0,
         )
         meta = _meta_of(dbs[0])
         assert meta["room"] == "6657"
@@ -143,7 +144,21 @@ class TestCollectCommand:
             message_callback=ANY,
             sink_factory=ANY,
             data_dir=ANY,
+            rejoin_interval=0.0,
         )
+
+    def test_collect_forwards_rejoin_interval(self, runner: CliRunner, tmp_path: Path) -> None:
+        """The re-join cadence is an operator decision, so the CLI must pass it through."""
+        mock_collector = MagicMock()
+        mock_collector.connect = AsyncMock(return_value=None)
+        mock_collector.aclose = AsyncMock(return_value=None)
+        out = tmp_path / "rejoin.db"
+
+        with patch(PATCH_ASYNC_COLLECTOR, return_value=mock_collector) as mock_collector_cls:
+            result = runner.invoke(app, ["-r", "6657", "-o", str(out), "--rejoin-interval", "45"])
+
+        assert result.exit_code == 0
+        assert mock_collector_cls.call_args.kwargs["rejoin_interval"] == 45.0
 
     def test_idle_timeout_exits_nonzero_and_closes_run_file(
         self, runner: CliRunner, tmp_path: Path

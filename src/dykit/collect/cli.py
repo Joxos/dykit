@@ -343,6 +343,16 @@ async def collect(
             ),
         ),
     ] = SETTINGS.exit_after_idle,
+    rejoin_interval: Annotated[
+        float,
+        Parameter(
+            name="--rejoin-interval",
+            help=(
+                "Re-send joingroup every N seconds so a dropped room "
+                "subscription recovers without reconnecting (0 = disabled)"
+            ),
+        ),
+    ] = SETTINGS.rejoin_interval,
 ) -> None:
     """Collect danmu messages from a Douyu room into one or more run files."""
     room_display = room
@@ -430,6 +440,7 @@ async def collect(
             message_callback=message_callback,
             sink_factory=sink_factory,
             data_dir=Path(DEFAULT_RUN_DIR),
+            rejoin_interval=rejoin_interval,
         )
 
         if storage == "sqlite":

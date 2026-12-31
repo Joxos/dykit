@@ -121,6 +121,7 @@ class AsyncCollector:
         message_callback: Callable[[DanmuMessage], None] | None = None,
         sink_factory: Callable[[], StorageHandler] | None = None,
         data_dir: Path | None = None,
+        rejoin_interval: float = 0.0,
     ) -> None:
         """Initialize the collector.
 
@@ -133,6 +134,11 @@ class AsyncCollector:
             sink_factory: Creates the *next* sink when rotating. Required for
                 ``rotate()``; without it the collector cannot shard.
             data_dir: Where to cache discovered endpoints for a fast warm start.
+            rejoin_interval: Re-send ``joingroup`` on a live session every N
+                seconds (0 disables it). Douyu answers heartbeats on a session
+                whose room subscription is gone, so such a session looks healthy
+                while receiving nothing; a re-join restores the stream without
+                reconnecting.
         """
         self.room_id = room_id
         self.storage = storage
@@ -151,6 +157,8 @@ class AsyncCollector:
         self._candidate_urls: list[str] = []
         self._candidate_index: int = 0
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._rejoin_interval = rejoin_interval
+        self._rejoin_task: asyncio.Task[None] | None = None
         self._discovery_task: asyncio.Task[None] | None = None
         self._connect_task: asyncio.Task[None] | None = None
         self._sink_lock = asyncio.Lock()
@@ -293,6 +301,7 @@ class AsyncCollector:
             raise
         finally:
             await self._stop_heartbeat()
+            await self._stop_rejoin()
             if self._discovery_task is not None:
                 self._discovery_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -327,6 +336,8 @@ class AsyncCollector:
                     await self._send_login()
                     await self._send_joingroup()
                     self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+                    if self._rejoin_interval > 0:
+                        self._rejoin_task = asyncio.create_task(self._rejoin_loop())
                     self._state = CaptureState.STREAMING
                     await self._process_messages()
                     return
@@ -336,6 +347,7 @@ class AsyncCollector:
                 logger.debug("session on %s ended: %s", url, exc)
             finally:
                 await self._stop_heartbeat()
+                await self._stop_rejoin()
                 self._websocket = None
                 self._state = CaptureState.CONNECTING
             return  # connected, then dropped: let the caller back off
@@ -506,6 +518,39 @@ class AsyncCollector:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._heartbeat_task
             self._heartbeat_task = None
+
+    async def _rejoin_loop(self) -> None:
+        """Re-send ``joingroup`` periodically so a lost room subscription recovers.
+
+        Heartbeat replies keep arriving on a session whose room subscription is
+        gone, so neither the read-idle timeout nor a process watchdog can see
+        that the stream is dead - only room traffic stops. ``joingroup`` is
+        idempotent: a repeat join neither duplicates messages nor resets the
+        session, so this may run for the whole session.
+
+        ``loginreq`` must never be repeated here: the server closes the socket
+        when it sees a second one.
+        """
+        while self._websocket is not None:
+            await asyncio.sleep(self._rejoin_interval)
+            if self._websocket is None:
+                return
+            try:
+                await self._send_joingroup()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # A failed send means the socket is already broken; the receive
+                # loop owns that case, so keep this task alive and just report.
+                logger.debug("re-join failed: %s", exc)
+
+    async def _stop_rejoin(self) -> None:
+        """Stop the re-join task."""
+        if self._rejoin_task:
+            self._rejoin_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._rejoin_task
+            self._rejoin_task = None
 
     async def _process_messages(self) -> None:
         """Receive loop.

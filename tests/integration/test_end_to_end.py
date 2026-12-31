@@ -134,12 +134,14 @@ class _FakeCollector:
         ws_url: str | None = None,
         sink_factory: Any | None = None,
         data_dir: Path | None = None,
+        rejoin_interval: float = 0.0,
     ) -> None:
         self.room_id = room_id
         self.storage = storage
         self.type_filter = type_filter
         self.type_exclude = type_exclude
         self.message_callback = message_callback
+        self.rejoin_interval = rejoin_interval
         self.rotations = 0
 
     async def aclose(self) -> None:

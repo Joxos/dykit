@@ -31,6 +31,12 @@ class CaptureSettings:
     msg_types_include: str | None = None
     msg_types_exclude: str | None = None
 
+    # --- connection -------------------------------------------------------
+    #: Re-send ``joingroup`` on a live session every N seconds. Douyu answers
+    #: heartbeats on a session whose room subscription is gone, so without this
+    #: such a session looks healthy while receiving nothing. 0 disables it.
+    rejoin_interval: float = 0.0
+
     # --- write path --------------------------------------------------------
     #: Roll over to a new run file after this many messages. The socket, the
     #: heartbeat and the in-flight buffer are untouched - the swap is a single
