@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,6 +15,29 @@ from dykit.collect.cli import app
 from ..cli_test_runner import CliRunner
 
 PATCH_ASYNC_COLLECTOR = "dykit.collect.cli.AsyncCollector"
+
+
+class _IdleCollector:
+    """A collector whose upstream never delivers a business message."""
+
+    def __init__(self) -> None:
+        self.message_callback: Any = None
+        self.connect_task: asyncio.Task[Any] | None = None
+        self.stop_called = False
+        self.rotations = 0
+        self.totals = {"committed": 0, "flushes": 0, "flush_errors": 0}
+
+    async def connect(self) -> None:
+        self.connect_task = asyncio.current_task()
+        await asyncio.Event().wait()
+
+    async def stop(self) -> None:
+        self.stop_called = True
+        if self.connect_task is not None:
+            self.connect_task.cancel()
+
+    async def aclose(self) -> None:
+        return None
 
 
 def _meta_of(path: Path) -> dict[str, str]:
@@ -119,3 +144,18 @@ class TestCollectCommand:
             sink_factory=ANY,
             data_dir=ANY,
         )
+
+    def test_idle_timeout_exits_nonzero_and_closes_run_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        out = tmp_path / "idle.db"
+        fake = _IdleCollector()
+        with patch(PATCH_ASYNC_COLLECTOR, return_value=fake):
+            result = runner.invoke(app, ["-r", "6657", "-o", str(out), "--exit-after-idle", "0.05"])
+
+        assert result.exit_code == 1
+        assert "No business message saved for 0.05 seconds; exiting for restart" in result.output
+        assert fake.stop_called
+        meta = _meta_of(out)
+        assert "ended_at" in meta
+        assert meta["room"] == "6657"

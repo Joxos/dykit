@@ -68,10 +68,32 @@ def _termination_signal_to_keyboardinterrupt(_signum: int, _frame: object) -> No
     raise KeyboardInterrupt
 
 
+class BusinessIdleExit(RuntimeError):
+    """Capture made no persisted business-message progress before its deadline."""
+
+
+async def _wait_for_business_idle(activity_event: asyncio.Event, seconds: float) -> None:
+    """Raise when no persisted message arrives for ``seconds``.
+
+    ``activity_event`` is set by the message callback only after a decoded
+    business message has been saved. Protocol replies such as ``mrkl`` never
+    reach that callback, so they cannot keep this watchdog alive.
+    """
+    while True:
+        try:
+            await asyncio.wait_for(activity_event.wait(), timeout=seconds)
+        except TimeoutError:
+            raise BusinessIdleExit(
+                f"No business message saved for {seconds:g} seconds; exiting for restart"
+            ) from None
+        activity_event.clear()
+
+
 async def _run_collector(
     collector: AsyncCollector,
     shutdown_event: asyncio.Event,
     rotate_event: asyncio.Event,
+    exit_after_idle: float = 0.0,
 ) -> None:
     """Run the collector until it exits, shutdown is asked for, or SIGHUP.
 
@@ -82,11 +104,27 @@ async def _run_collector(
     Shutdown cancels the connect task rather than only clearing a flag, so an
     await stuck in HTTP discovery (up to ~30s of retries) cannot delay exit.
     """
+    idle_task: asyncio.Task[None] | None = None
+    if exit_after_idle > 0:
+        activity_event = asyncio.Event()
+        original_callback = collector.message_callback
+
+        def note_business_message(message: DanmuMessage) -> None:
+            activity_event.set()
+            if original_callback is not None:
+                original_callback(message)
+
+        collector.message_callback = note_business_message
+        idle_task = asyncio.create_task(_wait_for_business_idle(activity_event, exit_after_idle))
+
     connect_task = asyncio.create_task(collector.connect())
     shutdown_task = asyncio.create_task(shutdown_event.wait())
     rotate_task = asyncio.create_task(rotate_event.wait())
     pending = {connect_task, shutdown_task, rotate_task}
+    if idle_task is not None:
+        pending.add(idle_task)
     shutdown_requested = False
+    idle_error: BusinessIdleExit | None = None
     try:
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -107,6 +145,13 @@ async def _run_collector(
                 rotate_event.clear()
                 rotate_task = asyncio.create_task(rotate_event.wait())
                 pending.add(rotate_task)
+            if idle_task is not None and idle_task in done:
+                try:
+                    idle_task.result()
+                except BusinessIdleExit as exc:
+                    idle_error = exc
+                shutdown_requested = True
+                break
             if shutdown_task in done:
                 shutdown_requested = True
                 break
@@ -133,6 +178,12 @@ async def _run_collector(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if idle_task is not None:
+            idle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await idle_task
+    if idle_error is not None:
+        raise idle_error
 
 
 def _make_sqlite_sink_factory(
@@ -282,6 +333,16 @@ async def collect(
             help="Stop cleanly after N seconds (0 = run until a signal)",
         ),
     ] = SETTINGS.stop_after,
+    exit_after_idle: Annotated[
+        float,
+        Parameter(
+            name="--exit-after-idle",
+            help=(
+                "Exit if no business message is saved for N seconds "
+                "(0 = disabled); heartbeat replies do not count"
+            ),
+        ),
+    ] = SETTINGS.exit_after_idle,
 ) -> None:
     """Collect danmu messages from a Douyu room into one or more run files."""
     room_display = room
@@ -387,7 +448,9 @@ async def collect(
             # a signal handler (Windows cannot, for any signal). Gating this on
             # `use_event_signals` silently disabled --stop-after and SIGHUP
             # everywhere the fallback path was taken.
-            await _run_collector(collector, shutdown_event, rotate_event)
+            await _run_collector(
+                collector, shutdown_event, rotate_event, exit_after_idle=exit_after_idle
+            )
         except KeyboardInterrupt:
             await collector.stop()
             print("Stopped.")

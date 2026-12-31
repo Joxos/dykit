@@ -49,6 +49,11 @@ class CaptureSettings:
     #: Stop cleanly after this many seconds. 0 runs until a signal. Useful for
     #: scripted captures, smoke tests, and rehearsing a restart by hand.
     stop_after: float = 0.0
+    #: Exit with an error after this many seconds without a persisted business
+    #: message. Protocol control frames such as heartbeat replies do not reset
+    #: this timer. 0 disables the check. A supervisor can restart the process
+    #: to replace a silently stale upstream session.
+    exit_after_idle: float = 0.0
 
 
 SETTINGS = CaptureSettings()
